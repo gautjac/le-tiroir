@@ -130,6 +130,22 @@ struct Interrogation: Sendable {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { throw InterrogationError.empty }
 
+        let data = try await send(replyBody(as: character, history: history, question: q, lang: lang))
+        let text = Self.firstText(in: data)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw InterrogationError.empty }
+        return trimmed
+    }
+
+    /// The reply request. The whole transcript is resent every turn, so automatic
+    /// caching (top-level `cache_control`) puts the breakpoint on the newest turn and
+    /// each turn reads what the previous one wrote. Haiku only caches a prefix past
+    /// 4 096 tokens: a short session is a free no-op, a long interrogation re-reads
+    /// its transcript at a tenth of the price.
+    func replyBody(as character: CharacterBrief,
+                   history: [BriefTurn],
+                   question q: String,
+                   lang: AppLang) -> [String: Any] {
         var messages = history.map { turn -> [String: Any] in
             [
                 "role": turn.speaker == .writer ? "user" : "assistant",
@@ -138,18 +154,13 @@ struct Interrogation: Sendable {
         }
         messages.append(["role": "user", "content": q])
 
-        let body: [String: Any] = [
+        return [
             "model": chatModel,
             "max_tokens": 700,
             "system": Self.inVoiceSystemPrompt(character, lang: lang),
             "messages": messages,
+            "cache_control": ["type": "ephemeral"],
         ]
-
-        let data = try await send(body)
-        let text = Self.firstText(in: data)
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw InterrogationError.empty }
-        return trimmed
     }
 
     // MARK: 2. Provoke (opus, forced tool_use)
@@ -276,7 +287,7 @@ struct Interrogation: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(key, forHTTPHeaderField: "x-api-key")
         request.setValue(anthropicVersion, forHTTPHeaderField: "anthropic-version")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try Self.encode(body)
         request.timeoutInterval = 90
 
         let data: Data
@@ -293,7 +304,17 @@ struct Interrogation: Sendable {
         guard (200..<300).contains(http.statusCode) else {
             throw InterrogationError.http(status: http.statusCode, message: Self.errorMessage(from: data))
         }
+        if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let usage = root["usage"] as? [String: Any] {
+            Log.ai.info("\(body["model"] as? String ?? "?", privacy: .public) usage: input=\(usage["input_tokens"] as? Int ?? 0) cache_read=\(usage["cache_read_input_tokens"] as? Int ?? 0) cache_write=\(usage["cache_creation_input_tokens"] as? Int ?? 0)")
+        }
         return data
+    }
+
+    /// Sorted keys: a Swift dictionary lists its keys in a different order from one
+    /// instance to the next, and the prompt cache only matches identical bytes.
+    static func encode(_ body: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
     /// Pull the concatenated text out of a plain (non-tool) completion.
